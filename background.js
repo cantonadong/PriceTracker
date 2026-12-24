@@ -21,6 +21,8 @@ function queueRefresh(task) {
 }
 
 async function restoreBackground() {
+  // Checks must go on even if the stored list cannot be read right now.
+  if (!await chrome.alarms.get(ALARM)) await chrome.alarms.create(ALARM, { delayInMinutes: 60, periodInMinutes: 60 });
   await watchStore.initialize();
   // Starting the browser must not restart the hour: check as soon as the last check is an hour old.
   const checked = (await watchStore.getWatches()).map(w => w.updatedAt || 0);
@@ -135,7 +137,8 @@ async function saveWatch(input) {
 
 function refreshAll(interactive = false) {
   return queueRefresh(async () => {
-  const watches = await watchStore.getWatches();
+  // Longest unchecked first, so a run cut short by the browser continues where it stopped.
+  const watches = [...await watchStore.getWatches()].sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
   const results = [];
   for (const watch of watches) results.push(await refreshWatch(watch.id, interactive));
   const failed = results.filter(result => !result.ok).length;
