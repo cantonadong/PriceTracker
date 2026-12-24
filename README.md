@@ -40,7 +40,7 @@ Chrome 同步空间约 100 KB，单项约 8 KB，最多 512 个键。标题、�
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/package-sync.ps1
 ```
 
-脚本只生成一个 `PriceTracker-1.3-sync.zip`，原样保留 manifest 中的固定身份，并检查 ID。包内只包含运行文件、图标和 README。
+脚本只生成一个 `PriceTracker-1.4-sync.zip`，原样保留 manifest 中的固定身份，并检查 ID。包内只包含运行文件、图标和 README。
 
 ## 用户验收
 
@@ -56,3 +56,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/package-sync.ps1
 - 需要登录、验证码或反爬验证的页面可能无法后台读取。
 - 网站结构变化时可重新选择价格区域。
 - 不同地区、登录状态或 Cookie 导致的价格差异，以该设备实际取得的价格为准。
+
+## 1.4（2026-12-24）
+
+- 选择价格的脚本只在使用时注入，普通网页不再加载扩展脚本，也不再每开一页就唤醒后台。
+- 解析价格的隐藏页面用完即关闭，不再常驻内存。
+- 启动浏览器时按上次检查时间安排下一次检查，不再每次启动都重新等一小时。

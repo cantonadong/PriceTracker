@@ -11,19 +11,25 @@ function reportBackgroundError(error) {
   console.error("价格守望：", error);
 }
 
+let queuedRefreshes = 0;
 function queueRefresh(task) {
+  queuedRefreshes++;
   const result = refreshQueue.then(task);
-  refreshQueue = result.catch(() => {});
+  // The parser page is a whole renderer process: close it once nothing is left to parse.
+  refreshQueue = result.catch(() => {}).then(() => --queuedRefreshes ? undefined : closeOffscreen());
   return result;
 }
 
-async function restoreBackground(firstInstall = false) {
-  await chrome.alarms.create(ALARM, { ...(firstInstall ? { delayInMinutes: 1 } : {}), periodInMinutes: 60 });
+async function restoreBackground() {
   await watchStore.initialize();
+  // Starting the browser must not restart the hour: check as soon as the last check is an hour old.
+  const checked = (await watchStore.getWatches()).map(w => w.updatedAt || 0);
+  const age = (Date.now() - Math.min(Date.now(), ...checked)) / 60000;
+  await chrome.alarms.create(ALARM, { delayInMinutes: Math.min(60, Math.max(1, 60 - age)), periodInMinutes: 60 });
   await watchStore.flushSync();
   await updateBadge();
 }
-chrome.runtime.onInstalled.addListener(() => restoreBackground(true).catch(reportBackgroundError));
+chrome.runtime.onInstalled.addListener(() => restoreBackground().catch(reportBackgroundError));
 chrome.runtime.onStartup.addListener(() => restoreBackground().catch(reportBackgroundError));
 
 chrome.alarms.onAlarm.addListener(alarm => {
@@ -39,14 +45,11 @@ chrome.action.onClicked.addListener(async tab => {
   await startPicker(tab.id);
 });
 
-async function startPicker(tabId) {
+// The picker is injected only when it is used, so ordinary pages neither load it nor wake this worker.
+async function startPicker(tabId, watch = null) {
   await chrome.scripting.insertCSS({ target: { tabId }, files: ["content.css"] });
-  try {
-    await chrome.tabs.sendMessage(tabId, { type: "START_PICKER" });
-  } catch {
-    await chrome.scripting.executeScript({ target: { tabId }, files: ["price-reader.js", "content.js"] });
-    await chrome.tabs.sendMessage(tabId, { type: "START_PICKER" });
-  }
+  await chrome.scripting.executeScript({ target: { tabId }, files: ["price-reader.js", "content.js"] });
+  await chrome.tabs.sendMessage(tabId, { type: "START_PICKER", watchId: watch?.id, watch }, { frameId: 0 });
 }
 
 chrome.notifications.onClicked.addListener(() => openDashboard());
@@ -87,10 +90,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     openWatchPicker(message.id).then(sendResponse).catch(error => sendResponse({ ok: false, error: error.message }));
     return true;
   }
-  if (message.type === "PICKER_READY" && sender.tab && sender.frameId === 0) {
-    takePendingPicker(sender.tab.id).then(sendResponse).catch(() => sendResponse(null));
-    return true;
-  }
   if (message.type === "SAVE_WATCH") {
     saveWatch(message.watch).then(sendResponse).catch(error => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -105,33 +104,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener(tabId => {
-  chrome.storage.session.remove(`picker-${tabId}`);
-});
-
 async function openWatchPicker(id) {
   const watches = await watchStore.getWatches();
   const watch = watches.find(w => w.id === id);
   if (!watch) throw new Error("商品已删除，请刷新列表");
   if (!/^https?:\/\//i.test(watch.url)) throw new Error("商品链接无效");
-  const tab = await chrome.tabs.create({ url: "about:blank", active: true });
-  const key = `picker-${tab.id}`;
-  try {
-    await chrome.storage.session.set({ [key]: { watch, expiresAt: Date.now() + 10 * 60 * 1000 } });
-    await chrome.tabs.update(tab.id, { url: watch.url });
-    return { ok: true };
-  } catch (error) {
-    await chrome.storage.session.remove(key);
-    throw error;
-  }
+  const tab = await chrome.tabs.create({ url: watch.url, active: true });
+  startPickerWhenLoaded(tab.id, watch).catch(reportBackgroundError);
+  return { ok: true };
 }
 
-async function takePendingPicker(tabId) {
-  const key = `picker-${tabId}`;
-  const pending = (await chrome.storage.session.get(key))[key];
-  if (!pending) return null;
-  await chrome.storage.session.remove(key);
-  return pending.expiresAt > Date.now() ? pending.watch : null;
+async function startPickerWhenLoaded(tabId, watch) {
+  // Polling keeps the worker alive while a slow product page loads. Injection itself waits until the page is ready.
+  for (let attempt = 0; attempt < 240; attempt++) {
+    let tab;
+    try { tab = await chrome.tabs.get(tabId); } catch { return; }
+    if (/^https?:/i.test(tab.url || "")) {
+      try { return await startPicker(tabId, watch); }
+      catch (error) { if (attempt === 239) throw error; /* An error page or a redirect: try again. */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
 }
 
 async function saveWatch(input) {
@@ -293,6 +286,11 @@ async function ensureOffscreen() {
     reasons: ["DOM_PARSER"],
     justification: "解析商品网页中的价格元素"
   });
+}
+
+async function closeOffscreen() {
+  try { if (await chrome.offscreen.hasDocument()) await chrome.offscreen.closeDocument(); }
+  catch (error) { reportBackgroundError(error); }
 }
 
 function notify(watch) {
